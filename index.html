@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Meeting-Protokoll Generator</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #f0f2f5;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    padding: 14px 24px;
+    background: #1f2937;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    padding: 16px;
+    min-height: 0;
+  }
+  @media (max-width: 800px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: #fff;
+    border-radius: 10px;
+    box-shadow: 0 1px 4px rgba(0,0,0,.08);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .panel-head {
+    padding: 10px 16px;
+    border-bottom: 1px solid #e5e7eb;
+    font-weight: 600;
+    color: #374151;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  textarea {
+    flex: 1;
+    border: none;
+    resize: none;
+    padding: 16px;
+    font-size: 14px;
+    font-family: inherit;
+    outline: none;
+  }
+  iframe {
+    flex: 1;
+    border: none;
+    background: #525659;
+  }
+  .placeholder {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #9ca3af;
+    font-size: 14px;
+    padding: 24px;
+    text-align: center;
+    line-height: 1.6;
+  }
+  button {
+    background: #2563eb;
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-size: 13px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button:disabled { background: #93c5fd; cursor: default; }
+  button.secondary { background: #059669; }
+  #status { font-size: 13px; color: #d1d5db; margin-left: auto; text-align: right; }
+  #status.error { color: #f87171; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📝 Meeting-Protokoll Generator</h1>
+  <span id="status"></span>
+</header>
+<main>
+  <div class="panel">
+    <div class="panel-head">
+      <span>Meeting-Notizen</span>
+      <button id="btnGenerate">Protokoll erstellen</button>
+    </div>
+    <textarea id="notes" placeholder="Notizen hier einfügen (Strg+V) — das Protokoll wird automatisch erstellt …"></textarea>
+  </div>
+  <div class="panel">
+    <div class="panel-head">
+      <span>Protokoll (PDF)</span>
+      <button id="btnDownload" class="secondary" disabled>⬇ PDF herunterladen</button>
+    </div>
+    <div class="placeholder" id="placeholder">
+      Hier erscheint die PDF-Vorschau.<br><br>
+      ℹ️ Die KI läuft komplett in deinem Browser — kostenlos und ohne Anmeldung.
+      Beim ersten Protokoll wird das KI-Modell einmalig heruntergeladen (~1,7 GB, wird danach gespeichert).
+    </div>
+    <iframe id="preview" style="display:none"></iframe>
+  </div>
+</main>
+
+<script type="module">
+import { CreateMLCEngine, prebuiltAppConfig } from "https://esm.run/@mlc-ai/web-llm";
+
+const { jsPDF } = window.jspdf;
+
+const MODEL = "Llama-3.2-3B-Instruct-q4f16_1-MLC";
+
+const notesEl = document.getElementById("notes");
+const statusEl = document.getElementById("status");
+const btnGenerate = document.getElementById("btnGenerate");
+const btnDownload = document.getElementById("btnDownload");
+const previewEl = document.getElementById("preview");
+const placeholderEl = document.getElementById("placeholder");
+
+let engine = null;
+let enginePromise = null;
+let currentDoc = null;
+let currentBlobUrl = null;
+let busy = false;
+
+function setStatus(text, isError) {
+  statusEl.textContent = text;
+  statusEl.className = isError ? "error" : "";
+}
+
+// Schema für das Protokoll — macht die PDF-Erzeugung deterministisch
+const PROTOKOLL_SCHEMA = {
+  type: "object",
+  properties: {
+    titel: { type: "string" },
+    datum: { type: "string" },
+    teilnehmer: { type: "array", items: { type: "string" } },
+    zusammenfassung: { type: "string" },
+    themen: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          titel: { type: "string" },
+          punkte: { type: "array", items: { type: "string" } }
+        },
+        required: ["titel", "punkte"]
+      }
+    },
+    beschluesse: { type: "array", items: { type: "string" } },
+    naechste_schritte: { type: "array", items: { type: "string" } }
+  },
+  required: ["titel", "datum", "teilnehmer", "zusammenfassung", "themen", "beschluesse", "naechste_schritte"]
+};
+
+const SYSTEM_PROMPT =
+  "Du bist ein professioneller Protokollant. Du erhältst rohe Stichwort-Notizen aus einem Meeting " +
+  "und verfasst daraus ein sauberes, formelles Meeting-Protokoll auf Deutsch. " +
+  "Formuliere die Stichpunkte zu vollständigen, klaren Sätzen aus. Erfinde keine Inhalte, " +
+  "die nicht aus den Notizen hervorgehen. Felder, zu denen die Notizen nichts hergeben, bleiben leer " +
+  "(leerer String bzw. leere Liste). Antworte ausschließlich mit einem JSON-Objekt mit genau diesen Feldern: " +
+  "titel (String), datum (String), teilnehmer (Liste von Strings), zusammenfassung (String, 2-4 Sätze), " +
+  "themen (Liste von Objekten mit titel und punkte), beschluesse (Liste von Strings), " +
+  "naechste_schritte (Liste von Strings).";
+
+async function loadEngine() {
+  if (engine) return engine;
+  if (!enginePromise) {
+    if (!navigator.gpu) {
+      throw new Error("Dein Browser unterstützt kein WebGPU. Bitte aktuelles Chrome oder Edge am PC verwenden.");
+    }
+    enginePromise = CreateMLCEngine(MODEL, {
+      initProgressCallback: (p) => {
+        const pct = Math.round((p.progress || 0) * 100);
+        setStatus(pct < 100 ? `KI-Modell wird geladen … ${pct}%` : "KI-Modell wird vorbereitet …");
+      }
+    });
+  }
+  engine = await enginePromise;
+  return engine;
+}
+
+async function generate() {
+  const notizen = notesEl.value.trim();
+  if (!notizen || busy) return;
+
+  busy = true;
+  btnGenerate.disabled = true;
+  try {
+    const llm = await loadEngine();
+
+    setStatus("KI erstellt das Protokoll …");
+    const reply = await llm.chat.completions.create({
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: "Hier sind die Meeting-Notizen:\n\n" + notizen }
+      ],
+      temperature: 0.3,
+      max_tokens: 3000,
+      response_format: { type: "json_object", schema: JSON.stringify(PROTOKOLL_SCHEMA) }
+    });
+
+    const text = reply.choices[0].message.content;
+    let protokoll;
+    try {
+      protokoll = JSON.parse(text);
+    } catch {
+      // Fallback: JSON aus der Antwort herausschneiden
+      const match = text.match(/\{[\s\S]*\}/);
+      if (!match) throw new Error("Die KI hat kein gültiges Protokoll geliefert — bitte erneut versuchen.");
+      protokoll = JSON.parse(match[0]);
+    }
+
+    renderPdf(protokoll);
+    setStatus("Fertig ✓");
+  } catch (err) {
+    setStatus("Fehler: " + (err.message || err), true);
+  } finally {
+    busy = false;
+    btnGenerate.disabled = false;
+  }
+}
+
+function renderPdf(p) {
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const pageW = 210, pageH = 297;
+  const margin = 22;
+  const maxW = pageW - margin * 2;
+  let y = margin;
+
+  function checkPage(needed) {
+    if (y + needed > pageH - margin) {
+      doc.addPage();
+      y = margin;
+    }
+  }
+
+  function writeLines(text, size, style, indent, lineGap) {
+    doc.setFont("helvetica", style || "normal");
+    doc.setFontSize(size);
+    const lines = doc.splitTextToSize(String(text), maxW - (indent || 0));
+    for (const line of lines) {
+      checkPage(size * 0.5);
+      doc.text(line, margin + (indent || 0), y);
+      y += size * 0.5 + (lineGap || 0);
+    }
+  }
+
+  function sectionTitle(title) {
+    y += 6;
+    checkPage(14);
+    doc.setDrawColor(37, 99, 235);
+    doc.setLineWidth(0.6);
+    doc.line(margin, y, margin + maxW, y);
+    y += 7;
+    doc.setTextColor(37, 99, 235);
+    writeLines(title, 13, "bold");
+    doc.setTextColor(0, 0, 0);
+    y += 2;
+  }
+
+  function bulletList(items) {
+    for (const item of items || []) {
+      checkPage(6);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(11);
+      doc.text("•", margin + 2, y);
+      const lines = doc.splitTextToSize(String(item), maxW - 8);
+      for (const line of lines) {
+        checkPage(6);
+        doc.text(line, margin + 7, y);
+        y += 5.5;
+      }
+      y += 1;
+    }
+  }
+
+  // Kopf
+  doc.setTextColor(31, 41, 55);
+  writeLines("Meeting-Protokoll", 22, "bold");
+  y += 2;
+  doc.setTextColor(0, 0, 0);
+  writeLines(p.titel || "", 15, "bold");
+  y += 2;
+
+  doc.setTextColor(107, 114, 128);
+  if (p.datum) writeLines("Datum: " + p.datum, 11);
+  if (p.teilnehmer && p.teilnehmer.length) writeLines("Teilnehmer: " + p.teilnehmer.join(", "), 11);
+  doc.setTextColor(0, 0, 0);
+
+  if (p.zusammenfassung) {
+    sectionTitle("Zusammenfassung");
+    writeLines(p.zusammenfassung, 11, "normal", 0, 0.8);
+  }
+
+  if (p.themen && p.themen.length) {
+    sectionTitle("Besprochene Themen");
+    for (const thema of p.themen) {
+      checkPage(10);
+      y += 2;
+      writeLines(thema.titel || "", 12, "bold");
+      y += 1;
+      bulletList(thema.punkte);
+    }
+  }
+
+  if (p.beschluesse && p.beschluesse.length) {
+    sectionTitle("Beschlüsse");
+    bulletList(p.beschluesse);
+  }
+
+  if (p.naechste_schritte && p.naechste_schritte.length) {
+    sectionTitle("Nächste Schritte");
+    bulletList(p.naechste_schritte);
+  }
+
+  // Fußzeile mit Seitenzahlen
+  const pages = doc.getNumberOfPages();
+  for (let i = 1; i <= pages; i++) {
+    doc.setPage(i);
+    doc.setFontSize(9);
+    doc.setTextColor(156, 163, 175);
+    doc.text(`Seite ${i} von ${pages}`, pageW / 2, pageH - 10, { align: "center" });
+  }
+
+  currentDoc = doc;
+  if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
+  currentBlobUrl = doc.output("bloburl");
+  previewEl.src = currentBlobUrl;
+  previewEl.style.display = "";
+  placeholderEl.style.display = "none";
+  btnDownload.disabled = false;
+}
+
+btnGenerate.addEventListener("click", generate);
+
+// Automatisch generieren, wenn Notizen eingefügt werden
+notesEl.addEventListener("paste", () => {
+  setTimeout(generate, 100); // warten bis der eingefügte Text im Feld ist
+});
+
+btnDownload.addEventListener("click", () => {
+  if (currentDoc) currentDoc.save("meeting-protokoll.pdf");
+});
+
+// Hinweis anzeigen, falls WebGPU fehlt
+if (!navigator.gpu) {
+  setStatus("⚠ Dieser Browser unterstützt kein WebGPU — bitte Chrome oder Edge am PC verwenden.", true);
+}
+</script>
+</body>
+</html>
