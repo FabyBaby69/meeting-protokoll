@@ -124,7 +124,9 @@
 </main>
 
 <script type="module">
-import { CreateMLCEngine, prebuiltAppConfig } from "https://esm.run/@mlc-ai/web-llm";
+// Die KI-Bibliothek wird erst beim ersten Protokoll nachgeladen (loadEngine) —
+// so ist die Seite sofort bedienbar, auch wenn das CDN kurz hakt.
+const WEBLLM_URL = "https://esm.run/@mlc-ai/web-llm@0.2.79";
 
 const { jsPDF } = window.jspdf;
 
@@ -189,14 +191,23 @@ async function loadEngine() {
     if (!navigator.gpu) {
       throw new Error("Dein Browser unterstützt kein WebGPU. Bitte aktuelles Chrome oder Edge am PC verwenden.");
     }
-    enginePromise = CreateMLCEngine(MODEL, {
-      initProgressCallback: (p) => {
-        const pct = Math.round((p.progress || 0) * 100);
-        setStatus(pct < 100 ? `KI-Modell wird geladen … ${pct}%` : "KI-Modell wird vorbereitet …");
-      }
-    });
+    enginePromise = (async () => {
+      setStatus("KI-Bibliothek wird geladen …");
+      const { CreateMLCEngine } = await import(WEBLLM_URL);
+      return CreateMLCEngine(MODEL, {
+        initProgressCallback: (p) => {
+          const pct = Math.round((p.progress || 0) * 100);
+          setStatus(pct < 100 ? `KI-Modell wird geladen … ${pct}%` : "KI-Modell wird vorbereitet …");
+        }
+      });
+    })();
   }
-  engine = await enginePromise;
+  try {
+    engine = await enginePromise;
+  } catch (e) {
+    enginePromise = null; // sonst bliebe der Fehler dauerhaft hängen
+    throw new Error("Modell-Download unterbrochen — bitte erneut auf 'Protokoll erstellen' klicken, der Download wird fortgesetzt. (" + (e.message || e) + ")");
+  }
   return engine;
 }
 
